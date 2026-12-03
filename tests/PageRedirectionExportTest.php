@@ -4,7 +4,10 @@ declare(strict_types=1);
 
 namespace Pushword\Flat\Tests;
 
+use Doctrine\DBAL\Connection;
 use PHPUnit\Framework\Attributes\Group;
+use Pushword\Core\Entity\Page;
+use Pushword\Core\Tests\Perf\QueryCountingTrait;
 use Pushword\Flat\Exporter\PageExporter;
 use Pushword\Flat\Exporter\RedirectionExporter;
 use Pushword\Flat\FlatFileContentDirFinder;
@@ -15,6 +18,8 @@ use Symfony\Component\Filesystem\Filesystem;
 #[Group('integration')]
 final class PageRedirectionExportTest extends KernelTestCase
 {
+    use QueryCountingTrait;
+
     private Filesystem $filesystem;
 
     private string $testContentDir;
@@ -83,6 +88,57 @@ final class PageRedirectionExportTest extends KernelTestCase
         self::assertStringContainsString('pushword', $csvContent);
         self::assertStringContainsString('https://pushword.piedweb.com', $csvContent);
         self::assertStringContainsString('301', $csvContent);
+    }
+
+    public function testPageAndRedirectionExportsShareOneCorpusQuery(): void
+    {
+        $container = self::getContainer();
+        $sync = $container->get(PageSync::class);
+        $catalog = $this->testContentDir.'/index.csv';
+        $redirections = $this->testContentDir.'/redirection.csv';
+        $otherPage = $this->testContentDir.'/kitchen-sink.md';
+        $this->startCountingQueries($container->get(Connection::class));
+
+        try {
+            foreach ([[], ['homepage', 'pushword']] as $slugs) {
+                $this->filesystem->remove([$catalog, $redirections, $otherPage]);
+                $queryOffset = \count($this->queryCounter->queries);
+                $sync->export('localhost.dev', false, $this->testContentDir, $slugs);
+                $corpusQueries = array_filter(
+                    \array_slice($this->queryCounter->queries, $queryOffset),
+                    static fn (string $sql): bool => str_contains($sql, 'FROM page ') && str_contains($sql, 'LEFT JOIN page ') && str_contains($sql, 'LEFT JOIN media '),
+                );
+
+                self::assertCount(1, $corpusQueries);
+                self::assertFileExists($catalog);
+                self::assertFileExists($redirections);
+                self::assertSame([] === $slugs, is_file($otherPage));
+                self::assertFileDoesNotExist($this->testContentDir.'/pushword.md');
+            }
+        } finally {
+            $this->stopCountingQueries();
+        }
+    }
+
+    public function testIndexOnlyExportReturnsTheWholeCorpusAndPreservesCurrentMarkdown(): void
+    {
+        $exporter = self::getContainer()->get(PageExporter::class);
+        $exporter->exportDir = $this->testContentDir;
+
+        $homepagePath = $this->testContentDir.'/homepage.md';
+        $this->filesystem->dumpFile($homepagePath, 'Current Markdown');
+        $this->filesystem->touch($homepagePath, time() + 60);
+
+        $pages = $exporter->exportPagesSubset([]);
+        $slugs = array_map(static fn (Page $page): string => $page->slug, $pages);
+
+        self::assertContains('homepage', $slugs);
+        self::assertContains('pushword', $slugs);
+        self::assertFileExists($this->testContentDir.'/index.csv');
+        self::assertFileDoesNotExist($this->testContentDir.'/kitchen-sink.md');
+
+        $exporter->exportPages();
+        self::assertSame('Current Markdown', $this->filesystem->readFile($homepagePath));
     }
 
     public function testRedirectionCsvHasNoLocaleColumn(): void

@@ -97,7 +97,8 @@ final class PageExporter
         );
     }
 
-    public function exportPages(bool $force = false): void
+    /** @return Page[] */
+    public function exportPages(bool $force = false): array
     {
         $this->exportedCount = 0;
         $this->skippedCount = 0;
@@ -105,6 +106,8 @@ final class PageExporter
         $pages = $this->pageRepo->findByHost($this->apps->get()->getMainHost());
 
         $this->exportPagesArray($pages, $force);
+
+        return $pages;
     }
 
     /**
@@ -112,8 +115,10 @@ final class PageExporter
      *
      * @param string[] $slugs
      * @param Page[]   $pages Pre-loaded pages to avoid extra DB query; if empty, loads from DB
+     *
+     * @return Page[] All pages used for the index, including redirections
      */
-    public function exportPagesSubset(array $slugs, array $pages = []): void
+    public function exportPagesSubset(array $slugs, array $pages = []): array
     {
         $this->exportedCount = 0;
         $this->skippedCount = 0;
@@ -122,24 +127,18 @@ final class PageExporter
             $pages = $this->pageRepo->findByHost($this->apps->get()->getMainHost());
         }
 
-        if ([] === $slugs) {
-            $this->exportIndex($pages);
-
-            return;
-        }
-
-        $slugSet = array_flip($slugs);
-        $subset = array_filter($pages, static fn (Page $page): bool => isset($slugSet[$page->slug]));
-
-        foreach ($subset as $page) {
-            if ($page->hasRedirection()) {
-                continue;
+        if ([] !== $slugs) {
+            $slugSet = array_flip($slugs);
+            foreach ($pages as $page) {
+                if (isset($slugSet[$page->slug]) && ! $page->hasRedirection()) {
+                    $this->exportPageSafe($page);
+                }
             }
-
-            $this->exportPageSafe($page);
         }
 
         $this->exportIndex($pages);
+
+        return $pages;
     }
 
     /**
